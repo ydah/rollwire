@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Reference Guide | rollwire</title>
+  <meta name="description" content="Detect ignored ActiveRecord rollbacks in joined nested transactions.">
+  <link rel="icon" href="../gem.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../style.css">
+</head>
+<body>
+<header>
+  <nav aria-label="Project">
+    <a class="brand" href="../"><img src="../gem.svg" width="36" height="36" alt="">rollwire</a>
+    <a href="https://github.com/ydah/rollwire">GitHub <span aria-hidden="true">↗</span></a>
+  </nav>
+</header>
+<main class="manual">
+  <aside><details open><summary>On this page</summary>
+<a href="#the-problem">The problem</a>
+<a href="#configuration">Configuration</a>
+<a href="#transactional-tests-and-fixtures">Transactional tests and fixtures</a>
+<a href="#reports-and-safety">Reports and safety</a>
+<a href="#isolator">Isolator</a>
+<a href="#compatibility">Compatibility</a>
+<a href="#performance">Performance</a>
+</details></aside>
+  <article>
+    <h1>Reference Guide</h1>
+    <p>Examples and options from the <a href="https://github.com/ydah/rollwire#readme">rollwire README on main</a>. Check the <a href="https://rubygems.org/gems/rollwire">published version</a> for release availability.</p>
+<h2 id="the-problem">The problem</h2>
+<p>Both records are committed in this example:</p>
+<pre><code class="language-ruby">User.transaction do
+  User.create!(name: &quot;Kotori&quot;)
+
+  User.transaction do
+    User.create!(name: &quot;Nemu&quot;)
+    raise ActiveRecord::Rollback
+  end
+end
+</code></pre>
+<p>The inner call joins the existing transaction. Rails catches
+<code>ActiveRecord::Rollback</code>, but there is no savepoint to roll back and the
+exception does not reach the outer block. This is documented behavior in
+<a href="https://api.rubyonrails.org/classes/ActiveRecord/Transactions/ClassMethods.html#method-i-transaction">Active Record transactions</a>.</p>
+<p>Rollwire reports this only when the joined block executes a write
+(<code>INSERT</code>, <code>UPDATE</code>, <code>DELETE</code>, or <code>SELECT ... FOR UPDATE</code>) before raising the
+rollback.</p>
+<h2 id="configuration">Configuration</h2>
+<p>Add an initializer:</p>
+<pre><code class="language-ruby">Rollwire.configure do |config|
+  config.mode = :raise
+  config.min_writes = 1
+  config.count_writes = true
+  config.capture_outer_location = true
+  config.backtrace_lines = 10
+  config.strict_patching = false
+  config.ignore_if = nil
+end
+</code></pre>
+<p>The Railtie defaults to <code>:raise</code> in <code>test</code> and <code>:log</code> in other Rails
+environments. Setting <code>mode</code> explicitly overrides the environment default.</p>
+<table>
+<thead>
+<tr>
+<th>Setting</th>
+<th>Default</th>
+<th>Purpose</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>mode</code></td>
+<td><code>:raise</code> in test, otherwise <code>:log</code></td>
+<td>Select reporting behavior</td>
+</tr>
+<tr>
+<td><code>min_writes</code></td>
+<td><code>1</code></td>
+<td>Minimum matching SQL statements before reporting</td>
+</tr>
+<tr>
+<td><code>count_writes</code></td>
+<td><code>true</code></td>
+<td>Disable to report even when no write was observed</td>
+</tr>
+<tr>
+<td><code>capture_outer_location</code></td>
+<td><code>true</code></td>
+<td>Record the real outer transaction location</td>
+</tr>
+<tr>
+<td><code>backtrace_lines</code></td>
+<td><code>10</code></td>
+<td>Control the amount of stack inspected for locations</td>
+</tr>
+<tr>
+<td><code>strict_patching</code></td>
+<td><code>false</code></td>
+<td>Raise instead of warning and disabling on an incompatible Active Record API</td>
+</tr>
+<tr>
+<td><code>ignore_if</code></td>
+<td><code>nil</code></td>
+<td>Callable that suppresses selected reports</td>
+</tr>
+</tbody>
+</table>
+<h3>Modes</h3>
+<ul>
+<li><code>:log</code> writes the report to <code>Rails.logger</code> (or stderr). It re-raises the
+original rollback inside Rails, so application behavior and final database
+state remain unchanged.</li>
+<li><code>:notify</code> emits <code>ignored_rollback.rollwire</code> with the report in
+<code>payload[:report]</code>. Database behavior is unchanged.</li>
+<li><code>:raise</code> replaces the ignored rollback with
+<code>Rollwire::IgnoredNestedRollback</code>. This escapes the joined block
+and rolls back the outer transaction.</li>
+</ul>
+<p><code>:raise</code> is intentionally test-only: it changes the final database state. In
+the opening example, <code>:log</code> and <code>:notify</code> leave both Kotori and Nemu committed;
+<code>:raise</code> leaves neither record committed.</p>
+<p>Subscribe to notification mode with:</p>
+<pre><code class="language-ruby">ActiveSupport::Notifications.subscribe(
+  &quot;ignored_rollback.rollwire&quot;
+) do |*, payload|
+  report = payload.fetch(:report)
+  ErrorTracker.notify(report.to_s)
+end
+</code></pre>
+<h3>Suppression</h3>
+<p>Suppress a known-safe region:</p>
+<pre><code class="language-ruby">Rollwire.suppress do
+  LegacyImporter.call
+end
+</code></pre>
+<p>Or ignore reports selectively:</p>
+<pre><code class="language-ruby">Rollwire.configure do |config|
+  config.ignore_if = lambda do |report|
+    report.inner_location&amp;.include?(&quot;lib/legacy/&quot;)
+  end
+end
+</code></pre>
+<p><code>Rollwire.disable!</code> and <code>Rollwire.enable!</code> disable or
+enable detection globally.</p>
+<h2 id="transactional-tests-and-fixtures">Transactional tests and fixtures</h2>
+<p>Rails transactional tests use a non-joinable outer transaction. This creates an
+important difference from production:</p>
+<ul>
+<li>An application transaction directly inside the test transaction gets a
+savepoint. Its rollback works, so there is no ignored rollback for this gem to
+detect—even if the same single application transaction would be unsafe in
+production.</li>
+<li>With two application transaction levels (service A calls service B), the
+first application transaction is a joinable savepoint and the second joins
+it. Rollwire detects a rollback in the second level.</li>
+</ul>
+<p>Installing this gem therefore does not make a single-transaction fixture test
+prove production behavior. It detects the problem only on execution paths where
+a joined nested transaction actually occurs.</p>
+<h2 id="reports-and-safety">Reports and safety</h2>
+<p>A log report identifies the inner and real outer transaction call sites:</p>
+<pre><code class="language-text">Rollwire::IgnoredNestedRollback
+
+ActiveRecord::Rollback was raised inside a transaction
+that joined an existing transaction.
+
+The 2 writes executed inside this block will not be rolled back.
+
+Inner transaction:
+  app/services/create_user.rb:24
+
+Outer transaction:
+  app/services/import_users.rb:61
+
+Use `requires_new: true` to roll back only the inner block,
+or propagate the failure to the outer transaction.
+</code></pre>
+<p>Write frames are isolated by Active Support execution context and database
+connection. SQL classification uses the payload SQL, not its event name, so
+<code>update_columns</code> and raw <code>execute</code> writes are included.</p>
+<p>Reporting failures are converted to warnings. Other than the dedicated
+exception in <code>:raise</code> mode, instrumentation errors do not replace the original
+rollback or change transaction behavior.</p>
+<h2 id="isolator">Isolator</h2>
+<p><a href="https://github.com/palkan/isolator">Isolator</a> detects non-atomic side effects
+and can limit nested transaction depth. Rollwire has a narrower
+purpose: it detects a rollback that was specifically ignored because a nested
+Active Record transaction joined its parent. The gems are complementary.</p>
+<h2 id="compatibility">Compatibility</h2>
+<p>The CI support matrix is:</p>
+<table>
+<thead>
+<tr>
+<th>Ruby</th>
+<th style="text-align:center">Active Record 7.1</th>
+<th style="text-align:center">Active Record 7.2</th>
+<th style="text-align:center">Active Record 8.0</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>3.1</td>
+<td style="text-align:center">✓</td>
+<td style="text-align:center">✓</td>
+<td style="text-align:center">—</td>
+</tr>
+<tr>
+<td>3.2</td>
+<td style="text-align:center">✓</td>
+<td style="text-align:center">✓</td>
+<td style="text-align:center">✓</td>
+</tr>
+<tr>
+<td>3.3</td>
+<td style="text-align:center">✓</td>
+<td style="text-align:center">✓</td>
+<td style="text-align:center">✓</td>
+</tr>
+<tr>
+<td>3.4</td>
+<td style="text-align:center">✓</td>
+<td style="text-align:center">✓</td>
+<td style="text-align:center">✓</td>
+</tr>
+<tr>
+<td>4.0</td>
+<td style="text-align:center">✓</td>
+<td style="text-align:center">✓</td>
+<td style="text-align:center">✓</td>
+</tr>
+</tbody>
+</table>
+<p>Ruby 3.1 with Active Record 8.0 is excluded because Active Record 8.0 requires
+Ruby 3.2 or newer. PostgreSQL and MySQL each have an Active Record 8.0 smoke
+job. Rails main runs as an allowed-failure forward-compatibility job.</p>
+<p>The patches target private Active Record transaction APIs. Unsupported API
+shapes produce a warning and automatically disable detection unless
+<code>strict_patching</code> is enabled.</p>
+<h2 id="performance">Performance</h2>
+<p>The non-nested path only checks whether a transaction is already open and then
+immediately delegates to Active Record.</p>
+<p><code>benchmark/non_nested_transaction.rb</code> measured the following on Ruby 4.0.0,
+Active Record 8.0.2, and SQLite3:</p>
+<table>
+<thead>
+<tr>
+<th>Case</th>
+<th style="text-align:right">Iterations/second</th>
+<th style="text-align:right">Time/iteration</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Without Rollwire</td>
+<td style="text-align:right">31,069.5</td>
+<td style="text-align:right">32.19 μs</td>
+</tr>
+<tr>
+<td>With Rollwire</td>
+<td style="text-align:right">30,310.6</td>
+<td style="text-align:right">32.99 μs</td>
+</tr>
+</tbody>
+</table>
+<p>The approximately 2.4% difference fell within <code>benchmark-ips</code> measurement
+error in that run. Reproduce it with:</p>
+<pre><code class="language-console">bundle exec appraisal rails_8_0 ruby benchmark/non_nested_transaction.rb
+</code></pre>
+  </article>
+</main>
+<footer>
+  <a href="https://rubygems.org/gems/rollwire">RubyGems</a>
+  <a href="https://github.com/ydah/rollwire#readme">README</a>
+  <a href="https://github.com/ydah/rollwire/issues">Issues</a>
+</footer>
+</body>
+</html>
